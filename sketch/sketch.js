@@ -52,7 +52,6 @@ const pauseVideo = () => { if (!RENDER && !usingWebcam) video.pause(); };
 function preload() {
   bodyPose = ml5.bodyPose('MoveNet', { modelType: 'SINGLEPOSE_THUNDER' });
   for (const sp of SPECIES_KEYS) SPECIES[sp].raw = loadImage(SPECIES[sp].src);
-  loadSegmenter();
 }
 
 function setup() {
@@ -197,21 +196,14 @@ async function fireShutter() {
     busy = false; scheduleNext(400); return;
   }
   debugPose = g;
-  // body silhouette for the soft-tissue layer (segmentation, or capsules if that fails)
-  let sil = null;
-  const seg = await segmentBody(frozen);
-  if (seg) {
-    const { s, ox, oy } = fit(vw, vh);
-    sil = document.createElement('canvas'); sil.width = width; sil.height = height;
-    sil.getContext('2d').drawImage(seg, ox, oy, vw * s, vh * s);
-    sil = limitToBody(sil, g, width, height);
-  } else sil = capsuleSilhouette(g, width, height);
+  // soft tissue is built from the skeleton itself (muscle bellies per segment), not from the
+  // camera silhouette, which only traces clothes
   const picks = {};
-  exposure = composeExposure(g, picks, sil);
+  exposure = composeExposure(g, picks);
   shot = { start: clock(), picks, frozen, vw, vh };
 }
 
-function composeExposure(g, picks, sil) {
+function composeExposure(g, picks) {
   const exp = document.createElement('canvas');
   exp.width = width; exp.height = height;
   const ex = exp.getContext('2d');
@@ -242,7 +234,8 @@ function composeExposure(g, picks, sil) {
   const lumps = document.createElement('canvas');
   lumps.width = width; lumps.height = height;
   drawCalluses(lumps.getContext('2d'), g, bodyUnit(g, width, height));
-  return developFilm(exp, sil, g, width, height, lumps);
+  const flesh = muscleField(g, width, height, mermaid);
+  return developFilm(exp, flesh, g, width, height, lumps);
 }
 
 // Map strip p->q of an X-ray mask onto body segment A->B, with feathered ends and sides.

@@ -4,7 +4,7 @@
 
 const FILM = {
   base: 0.05,          // film fog: the "black" is never pure black
-  flesh: 0.065,        // density of the thickest flesh (about a third of one bone, once developed)
+  flesh: 0.125,        // density of the thickest muscle (about a third of one bone, once developed)
   fleshDepth: 0.5,     // how far in from the edge (x body unit) the flesh reaches full thickness
   fringe: 0.02,        // faint hairy halo just outside the silhouette
   lumps: 0.3,          // joint thickening strength
@@ -108,22 +108,13 @@ function drawCalluses(ctx, g, unit) {
 // ---------- develop ----------
 
 // bones: canvas of bone density (additive, already includes calluses)
-// sil:   silhouette canvas in screen space (alpha = body), or null
-function developFilm(bones, sil, g, w, h, lumps) {
+// flesh: muscle thickness per pixel (0..1) from muscleField, or null
+function developFilm(bones, flesh, g, w, h, lumps) {
   const unit = bodyUnit(g, w, h);
 
   const boneD = bones.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
   const scat = blurred(bones, unit * 0.06, w, h);
   const boneBlur = blurred(bones, 2.5, w, h);          // for the unsharp mask
-
-  let mask = null, thick = null, halo = null;
-  if (sil) {
-    const sk = blurred(sil, 1.2, w, h);
-    mask = new Float32Array(w * h);
-    for (let k = 0; k < mask.length; k++) { const s0 = sk[k * 4 + 3] / 255; mask[k] = s0 < 0.35 ? 0 : s0 > 0.65 ? 1 : (s0 - 0.35) / 0.3; }
-    thick = thicknessMap(mask, w, h, unit * FILM.fleshDepth);
-    halo = blurred(sil, unit * 0.03, w, h);
-  }
   const lump = lumps ? lumps.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data : null;
   const mottle = mottleField(w, h, unit);
 
@@ -141,16 +132,12 @@ function developFilm(bones, sil, g, w, h, lumps) {
     for (let x = 0; x < w; x++, i += 4) {
       const k = i >> 2;
       let D = FILM.base;
-      if (sil) {
-        const s = mask[k];
-        // flesh: a rounded cross-section, thin and dark at the edge, building to the core
-        const m = mottle[k];
-        D += FILM.flesh * thick[k] * (0.75 + 0.5 * m);
-        // joints: a little lumpy extra density, only inside the body
-        if (lump) D += FILM.lumps * lump[i] * lump[i + 3] / 65025 * s;
-        // faint hair/skin fringe just outside the edge, broken up by noise
-        const fr = Math.max(0, halo[i + 3] / 255 - s) * Math.random();
-        D += FILM.fringe * fr * 3;
+      if (flesh) {
+        // muscle: bellies thick in the middle, thin over the joints, fibres along each segment
+        const f = flesh[k];
+        D += FILM.flesh * f * (0.85 + 0.3 * mottle[k]);
+        // joints: a little lumpy extra density where there is tissue to carry it
+        if (lump) D += FILM.lumps * lump[i] * lump[i + 3] / 65025 * Math.min(1, f * 3);
       }
       // bone: unsharp-masked so ribs and spines stay crisp on top of the flesh
       // (getImageData is un-premultiplied: density = colour x alpha)
@@ -247,5 +234,125 @@ function thicknessMap(mask, w, h, depth) {
   cx.putImageData(im, 0, 0);
   const sm = blurred(c, Math.max(1, depth * 0.08), w, h), out = new Float32Array(w * h);
   for (let k = 0; k < out.length; k++) out[k] = sm[k * 4 + 3] / 255;
+  return out;
+}
+
+// ---------- anatomical soft tissue ----------
+
+// Muscle bellies along each segment of the skeleton. For segment A->B at position s (0..1)
+// the half-width follows a belly profile (wide in the middle, narrow at the joints); across
+// the width the thickness is a round cross-section; fibres run along the segment.
+// hw = belly half-width, j0/j1 = half-width left over at each joint (x hw), bias = where the belly peaks.
+const MUSCLES = {
+  upperArm: { hw: 0.17, j0: 0.55, j1: 0.4, bias: 0.42 },   // deltoid / biceps, bulk toward the shoulder
+  foreArm:  { hw: 0.13, j0: 0.55, j1: 0.3, bias: 0.3 },    // forearm flexors, bulk near the elbow
+  thigh:    { hw: 0.26, j0: 0.75, j1: 0.4, bias: 0.38 },   // quadriceps
+  shin:     { hw: 0.17, j0: 0.5,  j1: 0.25, bias: 0.3 },   // calf, bulk high
+  tail:     { hw: 0.3,  j0: 0.9,  j1: 0.1, bias: 0.15 },   // fused legs taper to the fin
+};
+
+function muscleField(g, w, h, mermaid) {
+  const unit = bodyUnit(g, w, h);
+  const out = new Float32Array(w * h);
+  // 1-D fibre noise, smoothed: indexed across the muscle so stripes run along it
+  const N = 512, fib = new Float32Array(N);
+  for (let i = 0; i < N; i++) fib[i] = Math.random();
+  for (let r = 0; r < 1; r++) for (let i = 0; i < N; i++) fib[i] = (fib[i] + fib[(i + 1) % N] + fib[(i + N - 1) % N]) / 3;
+  const lo = Math.min(...fib), hi = Math.max(...fib);
+  for (let i = 0; i < N; i++) fib[i] = (fib[i] - lo) / (hi - lo);
+
+  const belly = (A, B, hw, j0, j1, bias, ext = 0.08, fibre = 1, gain = 1, profile = null) => {
+    const dx = B.x - A.x, dy = B.y - A.y, L = Math.hypot(dx, dy);
+    if (L < 2) return;
+    const ux = dx / L, uy = dy / L;
+    const pad = hw + 4;
+    const x0 = Math.max(0, Math.floor(Math.min(A.x, B.x) - pad - ext * L)), x1 = Math.min(w - 1, Math.ceil(Math.max(A.x, B.x) + pad + ext * L));
+    const y0 = Math.max(0, Math.floor(Math.min(A.y, B.y) - pad - ext * L)), y1 = Math.min(h - 1, Math.ceil(Math.max(A.y, B.y) + pad + ext * L));
+    const off = Math.random() * N, twist = (Math.random() - 0.5) * 6;
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const px = x - A.x, py = y - A.y;
+      const s = (px * ux + py * uy) / L;                 // along the segment
+      if (s < -ext || s > 1 + ext) continue;
+      const d = px * -uy + py * ux;                       // across
+      // belly profile: joint width at the ends, full width at 'bias'
+      const sc = Math.min(1, Math.max(0, s));
+      const t = sc < bias ? sc / bias : (1 - sc) / (1 - bias);
+      const prof = profile ? profile(sc) : (sc < bias ? j0 : j1) + (1 - (sc < bias ? j0 : j1)) * Math.sin(t * Math.PI / 2);
+      const endFade = s < 0 ? 1 + s / ext : s > 1 ? 1 - (s - 1) / ext : 1;
+      const r = hw * prof;
+      const q = d / r;
+      if (q <= -1 || q >= 1) continue;
+      let th = Math.sqrt(1 - q * q) * Math.min(1, prof) * endFade * gain;   // round cross-section, thicker in the belly
+      // fibres along the segment: strands indexed across the width, slightly twisted along it
+      // about one strand every 5 px, however wide the muscle is
+      const fi = ((q * 0.5 + 0.5) * Math.max(4, 2 * r / 4) + s * twist + off) % N;
+      th *= 1 - 0.75 * fibre * fib[fi | 0] ** 1.6;      // sharp dark gaps between strands
+      const k = y * w + x;
+      out[k] = out[k] + th - out[k] * th * 0.5;           // overlapping masses add, but soften
+    }
+  };
+
+  const S = g.seg;
+  for (const [name, piece] of SEGMENTS) {
+    const seg = S[name];
+    if (!seg || piece === 'torso' || piece === 'head') continue;
+    if (mermaid && (piece === 'thigh' || piece === 'shin')) continue;
+    const m = MUSCLES[piece];
+    belly(seg.A, seg.B, m.hw * unit, m.j0, m.j1, m.bias);
+  }
+  if (mermaid && g.tail) { const m = MUSCLES.tail; belly(g.tail.A, g.tail.B, m.hw * unit, m.j0, m.j1, m.bias); }
+
+  const k = g.k;
+  if (S.torso) {
+    const T = S.torso, sh = k.left_shoulder && k.right_shoulder ? p5.Vector.lerp(k.left_shoulder, k.right_shoulder, 0.5) : T.A;
+    const hp = k.left_hip && k.right_hip ? p5.Vector.lerp(k.left_hip, k.right_hip, 0.5) : T.B;
+    // trunk: shoulders wide, waist narrow, hips flaring (a smooth profile along the spine)
+    const knots = [[0, 0.45], [0.12, 1], [0.35, 0.92], [0.62, 0.7], [0.85, 0.86], [1, 0.55]];
+    const trunk = sc => {
+      for (let i = 1; i < knots.length; i++) if (sc <= knots[i][0]) {
+        const [s0, v0] = knots[i - 1], [s1, v1] = knots[i], u = (sc - s0) / (s1 - s0);
+        return v0 + (v1 - v0) * (1 - Math.cos(u * Math.PI)) / 2;
+      }
+      return knots[knots.length - 1][1];
+    };
+    belly(T.A, T.B, unit * 0.5, 0, 0, 0.5, 0.03, 0.35, 0.55, trunk);
+    // the long muscles either side of the spine, running its length
+    const ax = hp.x - sh.x, ay = hp.y - sh.y, al = Math.hypot(ax, ay) || 1, nx = -ay / al * unit * 0.1, ny = ax / al * unit * 0.1;
+    for (const sgn of [-1, 1]) belly({ x: sh.x + nx * sgn, y: sh.y + ny * sgn }, { x: hp.x + nx * sgn, y: hp.y + ny * sgn }, unit * 0.09, 0.5, 0.4, 0.55, 0.05, 1, 0.7);
+    // fan muscles that show the trunk's direction: chest (sternum -> shoulder) and the
+    // broad back muscle (armpit -> lower spine), running diagonally
+    const sternum = p5.Vector.lerp(sh, hp, 0.18), lowBack = p5.Vector.lerp(sh, hp, 0.82);
+    for (const side of ['left', 'right']) {
+      const s0 = k[side + '_shoulder'];
+      if (!s0) continue;
+      belly(sternum, p5.Vector.lerp(sternum, s0, 1.05), unit * 0.17, 0.7, 0.45, 0.4, 0.05, 1, 0.75);
+      const armpit = p5.Vector.lerp(s0, p5.Vector.lerp(sh, hp, 0.2), 0.15);
+      belly(armpit, p5.Vector.lerp(lowBack, armpit, 0.12), unit * 0.15, 0.7, 0.3, 0.3, 0.05, 1, 0.7);
+    }
+    // shoulder caps (deltoid / trapezius) bridging torso to arms
+    for (const side of ['left', 'right']) {
+      const s0 = k[side + '_shoulder'], e = k[side + '_elbow'];
+      if (s0 && e) belly(p5.Vector.lerp(s0, sh, 0.45), p5.Vector.lerp(s0, e, 0.3), unit * 0.13, 0.5, 0.4, 0.5, 0.1);
+    }
+    // hip / glute mass bridging torso to thighs
+    if (!mermaid) for (const side of ['left', 'right']) {
+      const hh = k[side + '_hip'], kn = k[side + '_knee'];
+      if (hh && kn) belly(p5.Vector.lerp(hh, hp, 0.4), p5.Vector.lerp(hh, kn, 0.25), unit * 0.2, 0.6, 0.6, 0.5, 0.08);
+    }
+  }
+  if (S.head) {
+    const H = S.head;
+    // neck from the base of the skull to the shoulders, then a thin layer over the skull
+    if (S.torso) belly(p5.Vector.lerp(H.A, H.B, 0.75), S.torso.A, unit * 0.13, 0.8, 0.9, 0.5, 0.15);
+    belly(H.A, H.B, H.halfW * 0.95, 0.6, 0.7, 0.5, 0.05, 0.2);
+  }
+  // soften, so the separate masses melt into one body without losing their shapes
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const cx = c.getContext('2d', { willReadFrequently: true }), im = cx.createImageData(w, h);
+  // overlapping masses roll off softly instead of clipping into flat plateaus
+  for (let i = 0; i < out.length; i++) { im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = 255; im.data[i * 4 + 3] = (1 - Math.exp(-1.3 * out[i])) * 255; }
+  cx.putImageData(im, 0, 0);
+  const sm = blurred(c, 0.8, w, h);
+  for (let i = 0; i < out.length; i++) out[i] = sm[i * 4 + 3] / 255;
   return out;
 }
