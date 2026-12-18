@@ -4,12 +4,14 @@
 
 const FILM = {
   base: 0.05,          // film fog: the "black" is never pure black
-  flesh: 0.30,         // density of the thickest flesh
-  skin: 0.07,          // even density of the whole silhouette (skin and thin edges)
-  fringe: 0.05,        // faint hairy halo just outside the silhouette
-  bone: 1.45,          // how much the bone layer adds
-  scatter: 0.35,       // soft glow around bone (X-ray scatter)
-  develop: 1.55,       // curve steepness: out = 1 - exp(-develop * density)
+  flesh: 0.065,        // density of the thickest flesh (about a third of one bone, once developed)
+  fleshDepth: 0.5,     // how far in from the edge (x body unit) the flesh reaches full thickness
+  fringe: 0.02,        // faint hairy halo just outside the silhouette
+  lumps: 0.3,          // joint thickening strength
+  bone: 2.1,           // how much the bone layer adds
+  sharpen: 0.9,        // unsharp mask on the bone layer only
+  scatter: 0.12,       // soft glow around bone (X-ray scatter)
+  develop: 1.9,        // curve steepness: out = 1 - exp(-develop * density)
   grain: 0.045,
   unevenness: 0.18,    // low-frequency exposure variation across the sheet
 };
@@ -112,13 +114,15 @@ function developFilm(bones, sil, g, w, h, lumps) {
 
   const boneD = bones.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
   const scat = blurred(bones, unit * 0.06, w, h);
-  const boneSoft = blurred(bones, 0.7, w, h);
+  const boneBlur = blurred(bones, 2.5, w, h);          // for the unsharp mask
 
-  let skin = null, thick = null, halo = null;
+  let mask = null, thick = null, halo = null;
   if (sil) {
-    skin = blurred(sil, 1.5, w, h);
-    thick = blurred(sil, unit * 0.22, w, h);
-    halo = blurred(sil, unit * 0.045, w, h);
+    const sk = blurred(sil, 1.2, w, h);
+    mask = new Float32Array(w * h);
+    for (let k = 0; k < mask.length; k++) { const s0 = sk[k * 4 + 3] / 255; mask[k] = s0 < 0.35 ? 0 : s0 > 0.65 ? 1 : (s0 - 0.35) / 0.3; }
+    thick = thicknessMap(mask, w, h, unit * FILM.fleshDepth);
+    halo = blurred(sil, unit * 0.03, w, h);
   }
   const lump = lumps ? lumps.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data : null;
   const mottle = mottleField(w, h, unit);
@@ -135,23 +139,23 @@ function developFilm(bones, sil, g, w, h, lumps) {
 
   for (let y = 0, i = 0; y < h; y++) {
     for (let x = 0; x < w; x++, i += 4) {
+      const k = i >> 2;
       let D = FILM.base;
       if (sil) {
-        // segmentation edges are soft: firm them up into a skin line
-        const s0 = skin[i + 3] / 255, s = s0 < 0.3 ? 0 : s0 > 0.7 ? 1 : (s0 - 0.3) / 0.4;
-        const t = thick[i + 3] / 255, hl = halo[i + 3] / 255;
-        // thickness: high in the middle of the body, falling to the edge; mottled like muscle and fat
-        const tt = Math.max(0, t * s - 0.18) / 0.82;
-        const m = mottle[i >> 2];
-        D += FILM.skin * s * (0.85 + 0.3 * m) + FILM.flesh * tt * tt * (3 - 2 * tt) * (0.7 + 0.6 * m);
-        // joints: lumpy extra density, only inside the body
-        if (lump) D += lump[i] * lump[i + 3] / 65025 * Math.max(s, 0.25);
-        // hair/skin fringe just outside the edge, broken up by noise
-        const fr = Math.max(0, hl - s) * (0.5 + Math.random());
+        const s = mask[k];
+        // flesh: a rounded cross-section, thin and dark at the edge, building to the core
+        const m = mottle[k];
+        D += FILM.flesh * thick[k] * (0.75 + 0.5 * m);
+        // joints: a little lumpy extra density, only inside the body
+        if (lump) D += FILM.lumps * lump[i] * lump[i + 3] / 65025 * s;
+        // faint hair/skin fringe just outside the edge, broken up by noise
+        const fr = Math.max(0, halo[i + 3] / 255 - s) * Math.random();
         D += FILM.fringe * fr * 3;
       }
-      // getImageData is un-premultiplied: density = colour x alpha
-      const b = (boneSoft[i] * boneSoft[i + 3] * 0.65 + boneD[i] * boneD[i + 3] * 0.35) / 65025;
+      // bone: unsharp-masked so ribs and spines stay crisp on top of the flesh
+      // (getImageData is un-premultiplied: density = colour x alpha)
+      const b0 = boneD[i] * boneD[i + 3] / 65025, bb = boneBlur[i] * boneBlur[i + 3] / 65025;
+      const b = Math.max(0, b0 + FILM.sharpen * (b0 - bb));
       D += FILM.bone * b + FILM.scatter * scat[i] * scat[i + 3] / 65025;
 
       // uneven exposure + vignette
@@ -169,7 +173,7 @@ function developFilm(bones, sil, g, w, h, lumps) {
   ox.putImageData(img, 0, 0);
   // a whisper of halation: the brightest parts bleed light into the film
   ox.globalCompositeOperation = 'screen';
-  ox.globalAlpha = 0.1;
+  ox.globalAlpha = 0.06;
   ox.filter = `blur(${Math.round(unit * 0.08)}px)`;
   ox.drawImage(out, 0, 0);
   ox.filter = 'none'; ox.globalAlpha = 1; ox.globalCompositeOperation = 'source-over';
@@ -199,7 +203,7 @@ function mottleField(w, h, unit) {
 
 // Keep only the segmented pixels near the skeleton: drops shadows on the wall and stray objects.
 function limitToBody(sil, g, w, h) {
-  const zone = capsuleSilhouette(g, w, h, 1.4);
+  const zone = capsuleSilhouette(g, w, h, 1.15);   // close to the skeleton: baggy clothes don't become flesh
   const z = zone.getContext('2d');
   z.filter = `blur(${Math.round(bodyUnit(g, w, h) * 0.12)}px)`;
   z.drawImage(zone, 0, 0); z.filter = 'none';
@@ -209,5 +213,39 @@ function limitToBody(sil, g, w, h) {
   o.drawImage(sil, 0, 0);
   o.globalCompositeOperation = 'destination-in';
   o.drawImage(zone, 0, 0);
+  return out;
+}
+
+// Flesh thickness from the silhouette: distance to the edge (two-pass chamfer), shaped like a
+// round limb's cross-section, sqrt(t(2-t)), then smoothed so the medial ridges don't show.
+function thicknessMap(mask, w, h, depth) {
+  const INF = 1e9, d = new Float32Array(w * h);
+  for (let k = 0; k < d.length; k++) d[k] = mask[k] > 0.5 ? INF : 0;
+  const a = 1, b = Math.SQRT2;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const k = y * w + x; if (!d[k]) continue;
+    let v = d[k];
+    if (x > 0) v = Math.min(v, d[k - 1] + a);
+    if (y > 0) { v = Math.min(v, d[k - w] + a); if (x > 0) v = Math.min(v, d[k - w - 1] + b); if (x < w - 1) v = Math.min(v, d[k - w + 1] + b); }
+    if (x === 0 || y === 0 || x === w - 1) v = Math.min(v, 1);
+    d[k] = v;
+  }
+  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
+    const k = y * w + x; if (!d[k]) continue;
+    let v = d[k];
+    if (x < w - 1) v = Math.min(v, d[k + 1] + a);
+    if (y < h - 1) { v = Math.min(v, d[k + w] + a); if (x < w - 1) v = Math.min(v, d[k + w + 1] + b); if (x > 0) v = Math.min(v, d[k + w - 1] + b); }
+    d[k] = v;
+  }
+  // shape + smooth through a canvas blur
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const cx = c.getContext('2d', { willReadFrequently: true }), im = cx.createImageData(w, h);
+  for (let k = 0; k < d.length; k++) {
+    const t = Math.min(1, d[k] / depth), th = Math.sqrt(t * (2 - t)) * mask[k];
+    im.data[k * 4] = im.data[k * 4 + 1] = im.data[k * 4 + 2] = 255; im.data[k * 4 + 3] = th * 255;
+  }
+  cx.putImageData(im, 0, 0);
+  const sm = blurred(c, Math.max(1, depth * 0.08), w, h), out = new Float32Array(w * h);
+  for (let k = 0; k < out.length; k++) out[k] = sm[k * 4 + 3] / 255;
   return out;
 }

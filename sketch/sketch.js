@@ -110,7 +110,7 @@ function buildMask(sp) {
     // keep the bone's own density (cortex brighter than marrow), compressed into the grey
     // range: this is film density, summed later, so overlaps get whiter, single bone stays grey
     const a = ss(0.004, 0.1, l - lb) * ss(lo * 0.45, lo, l);
-    const v = 255 * 0.55 * (0.12 + 0.88 * Math.pow(l, 1.5));
+    const v = 255 * 0.6 * (0.08 + 0.92 * Math.pow(l, 1.15));
     px[i] = px[i + 1] = px[i + 2] = v;
     px[i + 3] = a * 255;
   }
