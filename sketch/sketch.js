@@ -15,7 +15,7 @@ const VIDEO_PATH = VIDEOS[1];
 const VIEW = { human: 'front', bird: 'front', frog: 'front', monkey: 'side', fish: 'side', snake: 'any' };
 const MIN_CONFIDENCE = 0.35;  // average keypoint confidence needed to take a shot
 const SPECIES_KEYS = ['human', 'monkey', 'bird', 'fish', 'snake', 'frog'];
-const LIMB_OVERLAP = 0.1;   // extra length at both ends of limb bones so neighbours touch
+const LIMB_OVERLAP = 0.2;   // extra length at both ends of limb bones so neighbours touch
 
 // Exposure = a short stutter, never long enough to inspect the (mismatched) bones.
 // Each step: [what to show, ms]. 'flash' white · 'bones' X-ray on black · 'live' the body · 'black' nothing
@@ -52,6 +52,7 @@ const pauseVideo = () => { if (!RENDER && !usingWebcam) video.pause(); };
 function preload() {
   bodyPose = ml5.bodyPose('MoveNet', { modelType: 'SINGLEPOSE_THUNDER' });
   for (const sp of SPECIES_KEYS) SPECIES[sp].raw = loadImage(SPECIES[sp].src);
+  loadSegmenter();
 }
 
 function setup() {
@@ -106,9 +107,11 @@ function buildMask(sp) {
   const ss = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
   for (let i = 0; i < px.length; i += 4) {
     const l = px[i] / 255, lb = bd[i] / 255;
-    const a = ss(0.015, 0.12, l - lb) * ss(lo * 0.6, lo, l);
-    const v = Math.min(255, 70 + l * 200);
-    px[i] = v * 0.93; px[i + 1] = v * 0.97; px[i + 2] = v;  // faint cold tint
+    // keep the bone's own density (cortex brighter than marrow), compressed into the grey
+    // range: this is film density, summed later, so overlaps get whiter, single bone stays grey
+    const a = ss(0.004, 0.1, l - lb) * ss(lo * 0.45, lo, l);
+    const v = 255 * 0.55 * (0.12 + 0.88 * Math.pow(l, 1.5));
+    px[i] = px[i + 1] = px[i + 2] = v;
     px[i + 3] = a * 255;
   }
   g.putImageData(d, 0, 0);
@@ -194,12 +197,21 @@ async function fireShutter() {
     busy = false; scheduleNext(400); return;
   }
   debugPose = g;
+  // body silhouette for the soft-tissue layer (segmentation, or capsules if that fails)
+  let sil = null;
+  const seg = await segmentBody(frozen);
+  if (seg) {
+    const { s, ox, oy } = fit(vw, vh);
+    sil = document.createElement('canvas'); sil.width = width; sil.height = height;
+    sil.getContext('2d').drawImage(seg, ox, oy, vw * s, vh * s);
+    sil = limitToBody(sil, g, width, height);
+  } else sil = capsuleSilhouette(g, width, height);
   const picks = {};
-  exposure = composeExposure(g, picks);
+  exposure = composeExposure(g, picks, sil);
   shot = { start: clock(), picks, frozen, vw, vh };
 }
 
-function composeExposure(g, picks) {
+function composeExposure(g, picks, sil) {
   const exp = document.createElement('canvas');
   exp.width = width; exp.height = height;
   const ex = exp.getContext('2d');
@@ -226,7 +238,11 @@ function composeExposure(g, picks) {
     picks[name] = sp;
     stamp(sp, piece, seg);
   }
-  return exp;
+  // joints: extra lumpy density where two borrowed parts meet, so they read as grown together
+  const lumps = document.createElement('canvas');
+  lumps.width = width; lumps.height = height;
+  drawCalluses(lumps.getContext('2d'), g, bodyUnit(g, width, height));
+  return developFilm(exp, sil, g, width, height, lumps);
 }
 
 // Map strip p->q of an X-ray mask onto body segment A->B, with feathered ends and sides.
@@ -262,10 +278,10 @@ function drawBone(ctx, sp, piece, seg, g) {
   // feather: fade the strip's ends and sides so no edge is ever visible
   ctx.globalCompositeOperation = 'destination-in';
   const gx = ctx.createLinearGradient(x0, 0, x1, 0);
-  gx.addColorStop(0, 'rgba(0,0,0,0)'); gx.addColorStop(0.12, '#000'); gx.addColorStop(0.88, '#000'); gx.addColorStop(1, 'rgba(0,0,0,0)');
+  gx.addColorStop(0, 'rgba(0,0,0,0)'); gx.addColorStop(0.22, '#000'); gx.addColorStop(0.78, '#000'); gx.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = gx; ctx.fillRect(x0, -h, x1 - x0, 2 * h);
   const gy = ctx.createLinearGradient(0, -h, 0, h);
-  gy.addColorStop(0, 'rgba(0,0,0,0)'); gy.addColorStop(0.3, '#000'); gy.addColorStop(0.7, '#000'); gy.addColorStop(1, 'rgba(0,0,0,0)');
+  gy.addColorStop(0, 'rgba(0,0,0,0)'); gy.addColorStop(0.25, '#000'); gy.addColorStop(0.75, '#000'); gy.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = gy; ctx.fillRect(x0, -h, x1 - x0, 2 * h);
   ctx.restore();
 }
@@ -308,9 +324,8 @@ function drawExposure(alpha) {
   const ctx = drawingContext;
   ctx.save();
   ctx.globalAlpha = alpha;
-  ctx.globalCompositeOperation = 'lighter';
-  ctx.drawImage(exposure, 0, 0);
-  ctx.filter = 'blur(10px)'; ctx.globalAlpha = alpha * 0.35;   // soft glow of the phosphor
+  // full exposure replaces the frame; the fading afterimage is screened over the live body
+  ctx.globalCompositeOperation = alpha >= 1 ? 'source-over' : 'screen';
   ctx.drawImage(exposure, 0, 0);
   ctx.restore();
 }
